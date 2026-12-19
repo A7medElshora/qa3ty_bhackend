@@ -1,0 +1,62 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1795127343416,
+      "tag": "0000_qa3aty_security_first_core",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1795127511193,
+      "tag": "0001_qa3aty_lock_down_internal_functions",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795127749989,
+      "tag": "0002_qa3aty_provisioning_security",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1795251457447,
+      "tag": "0003_qa3aty_tenant_access_guards_and_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1795251543670,
+      "tag": "0004_qa3aty_tenant_account_cardinality",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1795251611197,
+      "tag": "0005_qa3aty_unique_customer_phone_per_tenant",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1795336530266,
+      "tag": "0006_qa3aty_reminder_queue_and_financial_reports",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1795508674396,
+      "tag": "0007_add_push_delivery_retry_state",
+      "breakpoints": true
+    }
+  ]
+}
