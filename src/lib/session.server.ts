@@ -33,8 +33,87 @@ export type RefreshSessionRecord = {
   rotatedHashes: { hash: string; rotatedAt: number }[];
 };
 
-// In-memory store for instant lookups and high performance
+/**
+ * Durable store: public.refresh_sessions (migration 0012).
+ *
+ * Cloudflare Workers run every request on whichever isolate is free, so a
+ * module-level Map cannot be the source of truth for a session that has to
+ * survive an hour of idle time: the map is empty on the next isolate and the
+ * client is told its session expired. The table is the source of truth; the map
+ * only caches what this isolate has already read.
+ */
 const memorySessions = new Map<string, RefreshSessionRecord>();
+
+type RefreshSessionRow = {
+  session_id: string;
+  family_id: string;
+  user_id: string;
+  tenant_id: string | null;
+  token_hash: string;
+  active_token_secret: string;
+  supabase_refresh_token: string;
+  created_at: string;
+  expires_at: string;
+  last_used_at: string;
+  is_revoked: boolean;
+  revoked_reason: string | null;
+  rotated_hashes: { hash: string; rotatedAt: number }[] | null;
+};
+
+function toSeconds(value: string | null | undefined, fallback: number): number {
+  if (!value) return fallback;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : fallback;
+}
+
+function rowToRecord(row: RefreshSessionRow): RefreshSessionRecord {
+  return {
+    sessionId: row.session_id,
+    familyId: row.family_id,
+    userId: row.user_id,
+    tenantId: row.tenant_id,
+    tokenHash: row.token_hash,
+    activeTokenSecret: row.active_token_secret,
+    supabaseRefreshToken: row.supabase_refresh_token,
+    createdAt: toSeconds(row.created_at, Math.floor(Date.now() / 1000)),
+    expiresAt: toSeconds(row.expires_at, Math.floor(Date.now() / 1000)),
+    lastUsedAt: toSeconds(row.last_used_at, Math.floor(Date.now() / 1000)),
+    isRevoked: row.is_revoked,
+    ...(row.revoked_reason ? { revokedReason: row.revoked_reason } : {}),
+    rotatedHashes: Array.isArray(row.rotated_hashes)
+      ? (row.rotated_hashes as { hash: string; rotatedAt: number }[])
+      : [],
+  };
+}
+
+async function adminClient() {
+  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+  return supabaseAdmin;
+}
+
+async function writeSession(session: RefreshSessionRecord): Promise<void> {
+  memorySessions.set(session.sessionId, session);
+  try {
+    const admin = await adminClient();
+    await admin.from("refresh_sessions").upsert({
+      session_id: session.sessionId,
+      family_id: session.familyId,
+      user_id: session.userId,
+      tenant_id: session.tenantId,
+      token_hash: session.tokenHash,
+      active_token_secret: session.activeTokenSecret,
+      supabase_refresh_token: session.supabaseRefreshToken,
+      created_at: new Date(session.createdAt * 1000).toISOString(),
+      expires_at: new Date(session.expiresAt * 1000).toISOString(),
+      last_used_at: new Date(session.lastUsedAt * 1000).toISOString(),
+      is_revoked: session.isRevoked,
+      revoked_reason: session.revokedReason ?? null,
+      rotated_hashes: session.rotatedHashes,
+    });
+  } catch (error) {
+    console.error("refresh_session_write_failed", error);
+  }
+}
 
 /**
  * Computes SHA-256 hash of a token string.
@@ -72,37 +151,6 @@ export function parseRefreshToken(token: string): { userId: string; sessionId: s
     return { userId, sessionId, secret: match[2]! };
   } catch {
     return null;
-  }
-}
-
-/**
- * Safely persists user sessions to Supabase user_metadata if available.
- */
-async function persistUserSessions(userId: string): Promise<void> {
-  const url = process.env["SUPABASE_URL"];
-  const serviceKey = process.env["SUPABASE_SERVICE_ROLE_KEY"];
-  if (!url || !serviceKey) return;
-
-  try {
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: userRes, error: getErr } = await supabaseAdmin.auth.admin.getUserById(userId);
-    if (getErr || !userRes?.user) return;
-
-    const userSessions: Record<string, RefreshSessionRecord> = {};
-    for (const [sId, session] of memorySessions.entries()) {
-      if (session.userId === userId) {
-        userSessions[sId] = session;
-      }
-    }
-
-    await supabaseAdmin.auth.admin.updateUserById(userId, {
-      user_metadata: {
-        ...(userRes.user.user_metadata || {}),
-        qa3aty_refresh_sessions: userSessions,
-      },
-    });
-  } catch {
-    // Graceful fallback if database/network is offline or in test environment
   }
 }
 
@@ -145,8 +193,7 @@ export async function createRefreshSession({
     rotatedHashes: [],
   };
 
-  memorySessions.set(sessionId, session);
-  void persistUserSessions(userId);
+  await writeSession(session);
 
   return {
     refreshToken: token,
@@ -159,25 +206,25 @@ export async function createRefreshSession({
 /**
  * Retrieves a refresh session by sessionId, falling back to persistent storage if needed.
  */
-export async function getRefreshSession(sessionId: string, userId?: string): Promise<RefreshSessionRecord | null> {
-  const cached = memorySessions.get(sessionId);
-  if (cached) return cached;
-
-  if (userId && process.env["SUPABASE_URL"] && process.env["SUPABASE_SERVICE_ROLE_KEY"]) {
-    try {
-      const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-      const { data: userRes } = await supabaseAdmin.auth.admin.getUserById(userId);
-      const stored = userRes?.user?.user_metadata?.["qa3aty_refresh_sessions"]?.[sessionId] as RefreshSessionRecord | undefined;
-      if (stored) {
-        memorySessions.set(sessionId, stored);
-        return stored;
-      }
-    } catch {
-      // Ignore fallback lookup errors
-    }
+export async function getRefreshSession(sessionId: string, _userId?: string): Promise<RefreshSessionRecord | null> {
+  // Always read the table: revocation (reuse detection, logout, password change)
+  // happens on another isolate, and a stale per-isolate cache would let a revoked
+  // session keep rotating.
+  try {
+    const admin = await adminClient();
+    const { data, error } = await admin
+      .from("refresh_sessions")
+      .select("*")
+      .eq("session_id", sessionId)
+      .maybeSingle();
+    if (error || !data) return null;
+    const record = rowToRecord(data as RefreshSessionRow);
+    memorySessions.set(sessionId, record);
+    return record;
+  } catch (error) {
+    console.error("refresh_session_read_failed", error);
+    return null;
   }
-
-  return null;
 }
 
 export type RotateSessionResult =
@@ -222,7 +269,7 @@ export async function rotateRefreshSession(
   if (now >= session.expiresAt) {
     session.isRevoked = true;
     session.revokedReason = "expired";
-    void persistUserSessions(session.userId);
+    await writeSession(session);
     return { ok: false, error: "expired", message: "انتهت صلاحية جلسة الدخول بعد 30 يومًا من عدم الاستخدام." };
   }
 
@@ -249,7 +296,48 @@ export async function rotateRefreshSession(
       session.supabaseRefreshToken = newSupabaseRefreshToken;
     }
 
-    void persistUserSessions(session.userId);
+    // Conditional write: only the request that still holds the current hash may
+    // rotate it. Two isolates refreshing at the same moment would otherwise
+    // overwrite each other, and the loser's token would look like reuse and
+    // revoke the whole session family - exactly the random logout we are fixing.
+    let rotatedByUs = true;
+    try {
+      const admin = await adminClient();
+      const { data: updated, error } = await admin
+        .from("refresh_sessions")
+        .update({
+          token_hash: session.tokenHash,
+          active_token_secret: session.activeTokenSecret,
+          supabase_refresh_token: session.supabaseRefreshToken,
+          last_used_at: new Date(session.lastUsedAt * 1000).toISOString(),
+          expires_at: new Date(session.expiresAt * 1000).toISOString(),
+          rotated_hashes: session.rotatedHashes,
+        })
+        .eq("session_id", session.sessionId)
+        .eq("token_hash", incomingHash)
+        .select("session_id");
+      if (error) {
+        console.error("refresh_session_rotate_failed", error);
+      } else if (!updated || updated.length === 0) {
+        rotatedByUs = false;
+      }
+    } catch (error) {
+      console.error("refresh_session_rotate_failed", error);
+    }
+
+    if (!rotatedByUs) {
+      // Another request won the rotation: hand this client the token that is
+      // actually current instead of a token the store no longer knows.
+      const current = await getRefreshSession(session.sessionId, session.userId);
+      if (current && !current.isRevoked) {
+        memorySessions.set(current.sessionId, current);
+        const currentToken = `qrt_${Buffer.from(`${current.userId}:${current.sessionId}`).toString("base64url")}.${current.activeTokenSecret}`;
+        return { ok: true, session: current, newRefreshToken: currentToken, isGraceReplay: true };
+      }
+      return { ok: false, error: "not_found", message: "انتهت جلسة الدخول. سجّل الدخول مجددًا." };
+    }
+
+    memorySessions.set(session.sessionId, session);
 
     return {
       ok: true,
@@ -298,8 +386,14 @@ export async function revokeFamily(familyId: string, reason = "family_revocation
       session.revokedReason = reason;
     }
   }
-  if (userId) {
-    void persistUserSessions(userId);
+  try {
+    const admin = await adminClient();
+    await admin
+      .from("refresh_sessions")
+      .update({ is_revoked: true, revoked_reason: reason })
+      .eq("family_id", familyId);
+  } catch (error) {
+    console.error("refresh_family_revoke_failed", error, userId ?? "");
   }
 }
 
@@ -307,13 +401,11 @@ export async function revokeFamily(familyId: string, reason = "family_revocation
  * Revokes a single session by sessionId.
  */
 export async function revokeSession(sessionId: string, reason = "revoked", userId?: string): Promise<boolean> {
-  const session = memorySessions.get(sessionId);
+  const session = await getRefreshSession(sessionId, userId);
   if (!session) return false;
   session.isRevoked = true;
   session.revokedReason = reason;
-  if (userId || session.userId) {
-    void persistUserSessions(userId || session.userId);
-  }
+  await writeSession(session);
   return true;
 }
 
@@ -336,7 +428,15 @@ export async function revokeAllUserSessions(userId: string, reason = "revoked_al
       session.revokedReason = reason;
     }
   }
-  await persistUserSessions(userId);
+  try {
+    const admin = await adminClient();
+    await admin
+      .from("refresh_sessions")
+      .update({ is_revoked: true, revoked_reason: reason })
+      .eq("user_id", userId);
+  } catch (error) {
+    console.error("refresh_user_revoke_failed", error);
+  }
 }
 
 /**

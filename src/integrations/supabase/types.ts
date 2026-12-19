@@ -14,6 +14,54 @@ export type Database = {
   }
   public: {
     Tables: {
+      refresh_sessions: {
+        Row: {
+          active_token_secret: string
+          created_at: string
+          expires_at: string
+          family_id: string
+          is_revoked: boolean
+          last_used_at: string
+          revoked_reason: string | null
+          rotated_hashes: Json
+          session_id: string
+          supabase_refresh_token: string
+          tenant_id: string | null
+          token_hash: string
+          user_id: string
+        }
+        Insert: {
+          active_token_secret: string
+          created_at?: string
+          expires_at: string
+          family_id: string
+          is_revoked?: boolean
+          last_used_at?: string
+          revoked_reason?: string | null
+          rotated_hashes?: Json
+          session_id: string
+          supabase_refresh_token: string
+          tenant_id?: string | null
+          token_hash: string
+          user_id: string
+        }
+        Update: {
+          active_token_secret?: string
+          created_at?: string
+          expires_at?: string
+          family_id?: string
+          is_revoked?: boolean
+          last_used_at?: string
+          revoked_reason?: string | null
+          rotated_hashes?: Json
+          session_id?: string
+          supabase_refresh_token?: string
+          tenant_id?: string | null
+          token_hash?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       audit_logs: {
         Row: {
           action: string
